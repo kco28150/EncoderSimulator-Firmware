@@ -21,6 +21,9 @@ typedef struct
   uint8_t theme;         /* 0 sombre, 1 clair      */
   uint8_t tcal_ok;       /* 1 : calibration tactile memorisee */
   float   tcal[6];       /* a b c d e f (TOUCH_Cal_t)         */
+  float   loop_fs[3];    /* boucles 4-20 mA : pleine echelle (bar) a 20 mA       */
+  float   loop_a[3];     /* boucles 4-20 mA : gain de calibration  (mesure = a*brut + b) */
+  float   loop_b[3];     /* boucles 4-20 mA : offset de calibration (mA)         */
 } Settings_t;
 
 extern Settings_t g_set;        /* valeurs courantes (modifiables directement) */

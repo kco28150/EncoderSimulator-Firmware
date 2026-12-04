@@ -30,6 +30,7 @@
 #include "encoder_sim.h"
 #include "cmd_parser.h"
 #include "ui.h"
+#include "loop420.h"
 
 /* USER CODE END Includes */
 
@@ -110,7 +111,8 @@ int main(void)
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
   ENC_Init();
-  UI_Init();            /* ecran TFT ILI9341 (~0,3 s) */
+  UI_Init();            /* ecran TFT ILI9341 (~0,3 s) ; charge aussi les reglages flash */
+  LOOP_Init();          /* 3 voies 4-20 mA (SPI3), apres SETTINGS_Load() : voies a 4 mA */
   CMD_Init();
 
   /* USER CODE END 2 */

@@ -42,7 +42,8 @@ typedef enum
   ENC_ERR_COUNT,
   ENC_ERR_NOT_RUNNING,
   ENC_ERR_PPCM,
-  ENC_ERR_PROFILE
+  ENC_ERR_PROFILE,
+  ENC_ERR_FULL         /* file de segments pleine */
 } ENC_Status_t;
 
 void         ENC_Init(void);
@@ -77,5 +78,25 @@ double       ENC_GetHz(void);              /* frequence reelle (apres arrondi AR
 bool         ENC_TakeDone(void);           /* true une fois a la fin d'un MOVE   */
 
 void         ENC_TimerIRQ(void);           /* a appeler depuis TIM2_IRQHandler   */
+
+/* ---- File de segments (pilotage par l'application Explofor_ITM) ------------
+ * Les segments sont enchaines dans l'IT de TIM2, sans arret entre deux
+ * segments (la periode du segment suivant est prechargee un etat avant la fin).
+ * Un segment est soit un deplacement (dir = +1 / -1, 'count' etats a la
+ * periode 'ticks'), soit une attente (dir = 0, 'count' periodes sans changer
+ * les sorties). Pendant l'execution, ENC_GetMode() renvoie ENC_MOVE.
+ * La file peut etre alimentee pendant l'execution (flux continu). */
+#define ENC_Q_SIZE            64u          /* capacite de la file (segments)     */
+#define ENC_Q_WAIT_HZ         1000.0       /* resolution des attentes : 1 ms     */
+
+ENC_Status_t ENC_QPush(int8_t dir, uint32_t ticks, uint32_t count, uint16_t id);
+ENC_Status_t ENC_QStart(void);             /* demarre si a l'arret et file non vide */
+void         ENC_QClear(void);             /* vide la file (sans arreter)        */
+uint16_t     ENC_QCount(void);             /* segments en attente (hors courant) */
+uint16_t     ENC_QFree(void);              /* places libres                      */
+bool         ENC_QActive(void);            /* file en cours d'execution          */
+bool         ENC_QCurrentId(uint16_t *id); /* id du segment courant              */
+bool         ENC_QTakeSegEvent(uint16_t *id); /* debut d'un segment (a signaler) */
+bool         ENC_QTakeEnd(void);           /* true une fois quand la file est epuisee */
 
 #endif /* ENCODER_SIM_H */

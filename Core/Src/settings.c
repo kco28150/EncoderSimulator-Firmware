@@ -17,18 +17,18 @@
 #define SET_ADDR      0x08060000u
 #define SET_SIZE      (128u * 1024u)
 #define SET_SECTOR    FLASH_SECTOR_7
-#define SET_MAGIC     0x53455432u      /* "SET2" */
-#define REC_WORDS     16u              /* 64 octets */
+#define SET_MAGIC     0x53455433u      /* "SET3" (SET2 = ancien format sans boucles 4-20 mA) */
+#define REC_WORDS     32u              /* 128 octets */
 #define SAVE_DELAY_MS 2000u            /* attend 2 s de stabilite avant d'ecrire */
 
 typedef struct
 {
   uint32_t   magic;
-  Settings_t s;            /* 44 octets */
+  Settings_t s;            /* 80 octets */
   uint32_t   seq;
   uint32_t   crc;
 } Rec_t;
-_Static_assert(sizeof(Rec_t) <= REC_WORDS * 4u, "record > 64 octets");
+_Static_assert(sizeof(Rec_t) <= REC_WORDS * 4u, "record > 128 octets");
 
 Settings_t g_set;
 static Settings_t s_saved;
@@ -42,6 +42,7 @@ static const Settings_t s_defaults =
 {
   .ppcm = 50.0f, .va_speed_mh = 300.0f, .va_depth_m = 1.0f, .jog_speed_mh = 200.0f, .theme = 0,
   .tcal_ok = 0, .tcal = {0},
+  .loop_fs = {400.0f, 400.0f, 400.0f}, .loop_a = {1.0f, 1.0f, 1.0f}, .loop_b = {0.0f, 0.0f, 0.0f},
 };
 
 /**
@@ -70,6 +71,12 @@ static uint32_t crc32(const uint8_t *p, uint32_t n)
  */
 static bool valid(const Settings_t *s)
 {
+  for (unsigned i = 0; i < 3u; i++)
+  {
+    if (!(s->loop_fs[i] >= 1.0f && s->loop_fs[i] <= 10000.0f)) return false;
+    if (!(s->loop_a[i] >= 0.5f && s->loop_a[i] <= 1.5f)) return false;
+    if (!(s->loop_b[i] >= -2.0f && s->loop_b[i] <= 2.0f)) return false;
+  }
   return s->ppcm >= (float)ENC_PPCM_MIN && s->ppcm <= (float)ENC_PPCM_MAX &&
          s->va_speed_mh > 0.0f && s->va_speed_mh <= (float)ENC_VMAX_MH &&
          s->jog_speed_mh > 0.0f && s->jog_speed_mh <= (float)ENC_VMAX_MH &&
@@ -175,7 +182,10 @@ static bool same(const Settings_t *a, const Settings_t *b)
   return a->ppcm == b->ppcm && a->va_speed_mh == b->va_speed_mh &&
          a->va_depth_m == b->va_depth_m && a->jog_speed_mh == b->jog_speed_mh &&
          a->theme == b->theme && a->tcal_ok == b->tcal_ok &&
-         memcmp(a->tcal, b->tcal, sizeof a->tcal) == 0;
+         memcmp(a->tcal, b->tcal, sizeof a->tcal) == 0 &&
+         memcmp(a->loop_fs, b->loop_fs, sizeof a->loop_fs) == 0 &&
+         memcmp(a->loop_a,  b->loop_a,  sizeof a->loop_a)  == 0 &&
+         memcmp(a->loop_b,  b->loop_b,  sizeof a->loop_b)  == 0;
 }
 
 /**

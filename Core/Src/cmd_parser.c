@@ -11,6 +11,7 @@
   *   ZERO        remise a zero de la position
   *   STATUS?     etat complet
   *   HELP / ?    aide
+  *   AO n x | P n x | PFS n x | FAULT n f | CAL n ... | LOOP   boucles 4-20 mA
   *
   *   Unites : x en imp (defaut), mm, cm, m      f en Hz (defaut), mh (m/h)
   ******************************************************************************
@@ -18,6 +19,7 @@
 #include "cmd_parser.h"
 #include "encoder_sim.h"
 #include "scenario.h"
+#include "loop420.h"
 #include "main.h"
 #include <string.h>
 #include <stdio.h>
@@ -296,6 +298,7 @@ static void err_status(ENC_Status_t st)
     case ENC_ERR_PPCM:        tx_str("ERR PPCM hors plage (0.1 .. 1000 imp/cm)\r\n"); break;
     case ENC_ERR_COUNT:       tx_str("ERR COUNT nombre d'impulsions invalide\r\n"); break;
     case ENC_ERR_NOT_RUNNING: tx_str("ERR IDLE aucun mouvement en cours\r\n"); break;
+    case ENC_ERR_FULL:        tx_str("ERR FULL file de segments pleine\r\n"); break;
     default:                  tx_str("ERR\r\n"); break;
   }
 }
@@ -357,9 +360,263 @@ static void cmd_help(void)
          "  STATUS?    etat complet\r\n"
          "  PPCM n     resolution en imp/cm (PPCM? pour lire), a l'arret\r\n"
          "  SCEN n     lance le scenario n (SCEN? pour la liste)\r\n"
+         "  Q VA id v y   file : ajoute un deplacement (v m/h, y m)\r\n"
+         "  Q WAIT id t   file : ajoute une attente (t s | ms | min)\r\n"
+         "  Q GO | Q CLR | Q?   file : demarre | arrete et vide | etat\r\n"
+         "  AO n x     boucle n (1..3) : courant x en mA          P n x   pression x en bar\r\n"
+         "  PFS n x    pleine echelle (20 mA) de la voie, en bar   LOOP [n]  etat des voies\r\n"
+         "  FAULT n f  OPEN (0 mA) | LO (3.5) | HI (21.5) | OFF\r\n"
+         "  CAL n RAW x | LO m | HI m | OFS m | CLR   calibration au multimetre\r\n"
          "  HELP       cette aide (ou ?)\r\n"
          "Unites : x = imp (defaut) | mm | cm | m    f = Hz (defaut) | mh\r\n"
          "Ex : VA 300 2.5   VA 500 -50cm   MOVE 120.5cm 800mh   RUN -500mh\r\n");
+}
+
+/**
+ * @brief  Lit un identifiant de segment (0..65535).
+ * @param  tok  Jeton.
+ * @param  id   Recoit l'identifiant.
+ * @retval false si invalide.
+ */
+static bool parse_id(const char *tok, uint16_t *id)
+{
+  double v; const char *u;
+  if (!parse_num(tok, &v, &u) || *u != '\0' || v < 0.0 || v > 65535.0) return false;
+  *id = (uint16_t)v;
+  return true;
+}
+
+/**
+ * @brief  Commandes de la file de segments :
+ *         Q VA id v y | Q WAIT id t | Q GO | Q CLR | Q (Q?).
+ *         Reponses : "OK Q id free=n", "OK Q GO", "OK Q CLR",
+ *         "Q run=0|1 seg=id n=.. free=.. pos=.." ou "ERR ...".
+ * @param  argc  Nombre de mots (argv[0] = "Q").
+ * @param  argv  Mots de la ligne.
+ */
+static void cmd_queue(int argc, char **argv)
+{
+  char buf[96];
+
+  if (argc == 1)
+  {
+    uint16_t id = 0;
+    bool run = ENC_QCurrentId(&id);
+    char p[48];
+    fmt_pos(p, sizeof p, ENC_GetStates());
+    if (run) snprintf(buf, sizeof buf, "Q run=1 seg=%u n=%u free=%u pos=%s\r\n",
+                      (unsigned)id, (unsigned)ENC_QCount(), (unsigned)ENC_QFree(), p);
+    else     snprintf(buf, sizeof buf, "Q run=0 seg=- n=%u free=%u pos=%s\r\n",
+                      (unsigned)ENC_QCount(), (unsigned)ENC_QFree(), p);
+    tx_str(buf);
+    return;
+  }
+
+  to_upper(argv[1]);
+  if (!strcmp(argv[1], "GO"))
+  {
+    ENC_Status_t st = ENC_QStart();
+    if (st == ENC_ERR_COUNT) { tx_str("ERR Q vide\r\n"); return; }
+    if (st != ENC_OK)        { err_status(st); return; }
+    tx_str("OK Q GO\r\n");
+  }
+  else if (!strcmp(argv[1], "CLR"))
+  {
+    ENC_Stop();
+    ENC_QClear();
+    tx_str("OK Q CLR\r\n");
+  }
+  else if (!strcmp(argv[1], "VA"))
+  {
+    /* Q VA id v y : v en m/h (ou Hz), y en m par defaut (ou imp, mm, cm), signe = sens */
+    uint16_t id; double v, hz; const char *u; int32_t p;
+    if (argc != 5 || !parse_id(argv[2], &id)) { tx_str("ERR SYNTAX Q VA id vitesse profondeur\r\n"); return; }
+    to_lower(argv[3]);
+    if (!parse_num(argv[3], &v, &u) || v <= 0.0) { tx_str("ERR VALUE vitesse\r\n"); return; }
+    if      (*u == '\0' || !strcmp(u, "mh") || !strcmp(u, "m/h")) hz = ENC_MhToHz(v);
+    else if (!strcmp(u, "hz"))                                     hz = v;
+    else { tx_str("ERR VALUE vitesse (unite : mh ou hz)\r\n"); return; }
+    if (!ENC_HzValid(hz)) { err_status(ENC_ERR_FREQ); return; }
+    if (!parse_distance_def(argv[4], &p, ENC_GetPulsesPerCm() * 100.0) || p == 0)
+    { tx_str("ERR VALUE profondeur\r\n"); return; }
+    uint32_t states = (uint32_t)((p > 0) ? p : -p) * ENC_STATES_PER_PULSE;
+    ENC_Status_t st = ENC_QPush((p > 0) ? 1 : -1, ENC_HzToTicks(hz), states, id);
+    if (st != ENC_OK) { err_status(st); return; }
+    snprintf(buf, sizeof buf, "OK Q %u free=%u\r\n", (unsigned)id, (unsigned)ENC_QFree());
+    tx_str(buf);
+  }
+  else if (!strcmp(argv[1], "WAIT"))
+  {
+    /* Q WAIT id t : t en s par defaut, ou ms / s / min */
+    uint16_t id; double t; const char *u;
+    if (argc != 4 || !parse_id(argv[2], &id)) { tx_str("ERR SYNTAX Q WAIT id duree\r\n"); return; }
+    to_lower(argv[3]);
+    if (!parse_num(argv[3], &t, &u) || t <= 0.0) { tx_str("ERR VALUE duree\r\n"); return; }
+    double ms;
+    if      (*u == '\0' || !strcmp(u, "s")) ms = t * 1000.0;
+    else if (!strcmp(u, "ms"))              ms = t;
+    else if (!strcmp(u, "min"))             ms = t * 60000.0;
+    else { tx_str("ERR VALUE duree (unite : ms, s ou min)\r\n"); return; }
+    if (ms < 1.0 || ms > 4.0e9) { tx_str("ERR VALUE duree\r\n"); return; }
+    ENC_Status_t st = ENC_QPush(0, 0u, (uint32_t)(ms + 0.5), id);
+    if (st != ENC_OK) { err_status(st); return; }
+    snprintf(buf, sizeof buf, "OK Q %u free=%u\r\n", (unsigned)id, (unsigned)ENC_QFree());
+    tx_str(buf);
+  }
+  else
+  {
+    tx_str("ERR SYNTAX Q VA | Q WAIT | Q GO | Q CLR | Q?\r\n");
+  }
+}
+
+/* ========================================================================== */
+/* Boucles 4-20 mA (module loop420)                                           */
+/* ========================================================================== */
+/**
+ * @brief  Lit un numero de voie entier 1..LOOP_CH_COUNT.
+ * @param  tok  Jeton.
+ * @param  ch   Recoit la voie.
+ * @retval false si invalide.
+ */
+static bool parse_ch(const char *tok, uint8_t *ch)
+{
+  double v; const char *u;
+  if (!parse_num(tok, &v, &u) || *u != '\0' || v < 1.0 || v > (double)LOOP_CH_COUNT) return false;
+  if (v != (double)(int)v) return false;
+  *ch = (uint8_t)v;
+  return true;
+}
+
+/**
+ * @brief  Lit une valeur avec unite facultative (ex. "12.5" ou "12.5ma").
+ *         Le jeton est mis en minuscules sur place.
+ * @param  tok   Jeton.
+ * @param  unit  Unite acceptee en minuscules ("ma", "bar").
+ * @param  v     Recoit la valeur.
+ * @retval false si syntaxe ou unite invalide.
+ */
+static bool parse_val_unit(char *tok, const char *unit, double *v)
+{
+  const char *u;
+  to_lower(tok);
+  if (!parse_num(tok, v, &u)) return false;
+  return (*u == '\0') || !strcmp(u, unit);
+}
+
+/**
+ * @brief  Envoie une ligne d'etat d'une voie :
+ *         "LOOP 1 I=12.000 mA  P=200.0 / 400 bar  [NORMAL]  cal a=1.0000 b=0.000".
+ * @param  ch      Voie 1..3.
+ * @param  prefix  Texte ajoute en tete ("" ou "OK ").
+ */
+static void loop_print(uint8_t ch, const char *prefix)
+{
+  static const char *const names[] = { "NORMAL", "OPEN", "LO", "HI" };
+  char i[20], p[20], fs[20], a[20], b[20], buf[128];
+  fmt_fixed(i,  sizeof i,  (double)LOOP_GetCurrent(ch),    3);
+  fmt_fixed(p,  sizeof p,  (double)LOOP_GetPressure(ch),   1);
+  fmt_fixed(fs, sizeof fs, (double)LOOP_GetFullScale(ch),  0);
+  fmt_fixed(a,  sizeof a,  (double)LOOP_GetCalGain(ch),    4);
+  fmt_fixed(b,  sizeof b,  (double)LOOP_GetCalOffset(ch),  3);
+  snprintf(buf, sizeof buf, "%sLOOP %u I=%s mA  P=%s / %s bar  [%s]  cal a=%s b=%s\r\n",
+           prefix, (unsigned)ch, i, p, fs, names[(unsigned)LOOP_GetFault(ch)], a, b);
+  tx_str(buf);
+}
+
+/**
+ * @brief  Envoie le message "ERR ..." d'un code du module boucles.
+ * @param  st  Code renvoye par une fonction LOOP_xxx.
+ */
+static void err_loop(LOOP_Status_t st)
+{
+  switch (st)
+  {
+    case LOOP_ERR_CH:    tx_str("ERR CH voie invalide (1..3)\r\n"); break;
+    case LOOP_ERR_RANGE: tx_str("ERR RANGE valeur hors plage\r\n"); break;
+    case LOOP_ERR_SPI:   tx_str("ERR SPI echec de transfert vers le DAC\r\n"); break;
+    case LOOP_ERR_CAL:   tx_str("ERR CAL points inutilisables (LO puis HI, ecart >= 8 mA, gain 0.5..1.5, offset +/-2 mA)\r\n"); break;
+    default:             tx_str("ERR\r\n"); break;
+  }
+}
+
+/**
+ * @brief  Commandes des boucles 4-20 mA :
+ *           AO n x[ma] | P n x[bar] | PFS n x[bar] | FAULT n OPEN|LO|HI|OFF |
+ *           CAL n RAW x | CAL n LO m | CAL n HI m | CAL n OFS m | CAL n CLR | LOOP [n]
+ * @param  argc  Nombre de mots (argv[0] = nom de la commande, en majuscules).
+ * @param  argv  Mots de la ligne.
+ */
+static void cmd_loop(int argc, char **argv)
+{
+  uint8_t ch; double v; LOOP_Status_t st;
+
+  if (!strcmp(argv[0], "LOOP"))
+  {
+    if (argc == 1) { for (uint8_t c = 1; c <= LOOP_CH_COUNT; c++) loop_print(c, ""); return; }
+    if (argc != 2 || !parse_ch(argv[1], &ch)) { tx_str("ERR SYNTAX LOOP [voie]\r\n"); return; }
+    loop_print(ch, "");
+  }
+  else if (!strcmp(argv[0], "AO"))
+  {
+    if (argc != 3 || !parse_ch(argv[1], &ch)) { tx_str("ERR SYNTAX AO voie courant[mA]  (ex : AO 1 12.5)\r\n"); return; }
+    if (!parse_val_unit(argv[2], "ma", &v))   { tx_str("ERR VALUE courant (unite : mA)\r\n"); return; }
+    st = LOOP_SetCurrent(ch, (float)v);
+    if (st != LOOP_OK) { err_loop(st); return; }
+    loop_print(ch, "OK ");
+  }
+  else if (!strcmp(argv[0], "P"))
+  {
+    if (argc != 3 || !parse_ch(argv[1], &ch)) { tx_str("ERR SYNTAX P voie pression[bar]  (ex : P 1 150.5)\r\n"); return; }
+    if (!parse_val_unit(argv[2], "bar", &v))  { tx_str("ERR VALUE pression (unite : bar)\r\n"); return; }
+    st = LOOP_SetPressure(ch, (float)v);
+    if (st != LOOP_OK) { err_loop(st); return; }
+    loop_print(ch, "OK ");
+  }
+  else if (!strcmp(argv[0], "PFS"))
+  {
+    if (argc != 3 || !parse_ch(argv[1], &ch)) { tx_str("ERR SYNTAX PFS voie echelle[bar]  (ex : PFS 1 400)\r\n"); return; }
+    if (!parse_val_unit(argv[2], "bar", &v))  { tx_str("ERR VALUE echelle (unite : bar)\r\n"); return; }
+    st = LOOP_SetFullScale(ch, (float)v);
+    if (st != LOOP_OK) { err_loop(st); return; }
+    loop_print(ch, "OK ");
+  }
+  else if (!strcmp(argv[0], "FAULT"))
+  {
+    LOOP_Fault_t f;
+    if (argc != 3 || !parse_ch(argv[1], &ch)) { tx_str("ERR SYNTAX FAULT voie OPEN|LO|HI|OFF\r\n"); return; }
+    to_upper(argv[2]);
+    if      (!strcmp(argv[2], "OPEN")) f = LOOP_FAULT_OPEN;
+    else if (!strcmp(argv[2], "LO"))   f = LOOP_FAULT_LO;
+    else if (!strcmp(argv[2], "HI"))   f = LOOP_FAULT_HI;
+    else if (!strcmp(argv[2], "OFF"))  f = LOOP_FAULT_NONE;
+    else { tx_str("ERR SYNTAX FAULT voie OPEN|LO|HI|OFF\r\n"); return; }
+    st = LOOP_SetFault(ch, f);
+    if (st != LOOP_OK) { err_loop(st); return; }
+    loop_print(ch, "OK ");
+  }
+  else /* CAL */
+  {
+    if (argc < 3 || !parse_ch(argv[1], &ch))
+    { tx_str("ERR SYNTAX CAL voie RAW x | LO m | HI m | OFS m | CLR\r\n"); return; }
+    to_upper(argv[2]);
+    if (!strcmp(argv[2], "CLR") && argc == 3)
+    {
+      st = LOOP_CalClear(ch);
+    }
+    else if (argc == 4 && parse_val_unit(argv[3], "ma", &v))
+    {
+      if      (!strcmp(argv[2], "RAW")) st = LOOP_CalSetRaw(ch, (float)v);
+      else if (!strcmp(argv[2], "LO"))  st = LOOP_CalPoint(ch, false, (float)v);
+      else if (!strcmp(argv[2], "HI"))  st = LOOP_CalPoint(ch, true,  (float)v);
+      else if (!strcmp(argv[2], "OFS")) st = LOOP_CalOffset(ch, (float)v);
+      else { tx_str("ERR SYNTAX CAL voie RAW x | LO m | HI m | OFS m | CLR\r\n"); return; }
+    }
+    else { tx_str("ERR SYNTAX CAL voie RAW x | LO m | HI m | OFS m | CLR\r\n"); return; }
+
+    if (st != LOOP_OK) { err_loop(st); return; }
+    if (!strcmp(argv[2], "RAW")) tx_str("OK CAL RAW sortie brute sans correction (mesurer au multimetre)\r\n");
+    else                         loop_print(ch, "OK CAL ");
+  }
 }
 
 /**
@@ -372,11 +629,11 @@ static void cmd_help(void)
  */
 static void execute(char *line)
 {
-  char *argv[4];
+  char *argv[6];
   int argc = 0;
   char buf[128];
 
-  for (char *t = strtok(line, " \t"); t && argc < 4; t = strtok(NULL, " \t"))
+  for (char *t = strtok(line, " \t"); t && argc < 6; t = strtok(NULL, " \t"))
     argv[argc++] = t;
   if (argc == 0) return;
 
@@ -487,6 +744,10 @@ static void execute(char *line)
     if (st != ENC_OK) { err_status(st); return; }
     scen_describe(n, "OK SCEN ");
   }
+  else if (!strcmp(argv[0], "Q"))
+  {
+    cmd_queue(argc, argv);
+  }
   else if (!strcmp(argv[0], "ZERO") || !strcmp(argv[0], "RESET") || !strcmp(argv[0], "RST"))
   {
     ENC_Zero();
@@ -521,6 +782,11 @@ static void execute(char *line)
       snprintf(buf, sizeof buf, "       pos=%s\r\n", p);
     }
     tx_str(buf);
+  }
+  else if (!strcmp(argv[0], "AO") || !strcmp(argv[0], "P") || !strcmp(argv[0], "PFS") ||
+           !strcmp(argv[0], "FAULT") || !strcmp(argv[0], "CAL") || !strcmp(argv[0], "LOOP"))
+  {
+    cmd_loop(argc, argv);
   }
   else if (!strcmp(argv[0], "HELP") || argv[0][0] == '\0')
   {
@@ -605,6 +871,32 @@ void CMD_Process(void)
     tx_str(buf);
     prompt();
     for (uint16_t i = 0; i < s_len; i++) tx_char(s_line[i]);
+  }
+
+  /* File de segments : debuts de segments et fin de file */
+  {
+    uint16_t id;
+    bool any = false;
+    char buf[72];
+    while (ENC_QTakeSegEvent(&id))
+    {
+      snprintf(buf, sizeof buf, "%sSEG %u\r\n", any ? "" : "\r\n", (unsigned)id);
+      tx_str(buf);
+      any = true;
+    }
+    if (ENC_QTakeEnd())
+    {
+      char p[48];
+      fmt_pos(p, sizeof p, ENC_GetStates());
+      snprintf(buf, sizeof buf, "%sQEND pos=%s\r\n", any ? "" : "\r\n", p);
+      tx_str(buf);
+      any = true;
+    }
+    if (any)
+    {
+      prompt();
+      for (uint16_t i = 0; i < s_len; i++) tx_char(s_line[i]);
+    }
   }
 
   /* LED verte allumee pendant un mouvement */

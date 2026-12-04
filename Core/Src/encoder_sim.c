@@ -46,6 +46,32 @@ static volatile uint16_t   s_prof_seg;
 static volatile uint32_t   s_prof_left;         /* etats restants dans le segment */
 static double              s_ppcm      = ENC_DEFAULT_PPCM;
 
+/* File de segments (ENC_Q...) : producteur = boucle principale (s_q_tail),
+ * consommateur = IT TIM2 (s_q_head). Index libres modulo 2^16, masques. */
+typedef struct
+{
+  int8_t   dir;        /* +1 / -1 : deplacement, 0 : attente */
+  uint32_t ticks;      /* periode TIM2 (ARR + 1)              */
+  uint32_t count;      /* nombre d'etats (ou de periodes)      */
+  uint16_t id;         /* identifiant fourni par le PC         */
+} q_seg_t;
+
+#define Q_MASK      (ENC_Q_SIZE - 1u)
+#define QEV_SIZE    16u
+#define QEV_MASK    (QEV_SIZE - 1u)
+
+static q_seg_t             s_q[ENC_Q_SIZE];
+static volatile uint16_t   s_q_head    = 0;     /* lu par l'IT     */
+static volatile uint16_t   s_q_tail    = 0;     /* ecrit par main  */
+static volatile bool       s_qmode     = false; /* file en cours   */
+static volatile int8_t     s_q_dir     = 0;     /* sens du segment courant (0 = attente) */
+static volatile uint32_t   s_q_left    = 0;     /* etats restants du segment courant */
+static volatile uint16_t   s_q_cur_id  = 0;
+static volatile bool       s_q_end     = false;
+static volatile uint16_t   s_qev[QEV_SIZE];     /* debuts de segments a signaler */
+static volatile uint16_t   s_qev_w     = 0;     /* ecrit par l'IT  */
+static uint16_t            s_qev_r     = 0;     /* lu par main     */
+
 /* -------------------------------------------------------------------------- */
 /**
  * @brief  Convertit une frequence d'impulsions en periode de TIM2 :
@@ -183,7 +209,7 @@ ENC_Status_t ENC_Run(double hz_signed)
 ENC_Status_t ENC_SetSpeed(double hz)
 {
   if (s_mode == ENC_IDLE) return ENC_ERR_NOT_RUNNING;
-  if (s_prof)             return ENC_ERR_PROFILE;
+  if (s_prof || s_qmode)  return ENC_ERR_PROFILE;
   if (!hz_valid(hz))      return ENC_ERR_FREQ;
 
   s_ticks   = hz_to_ticks(hz);
@@ -261,6 +287,8 @@ void ENC_Stop(void)
   s_remaining = 0;
   s_mode      = ENC_IDLE;
   s_prof      = false;
+  s_qmode     = false;
+  s_q_head    = s_q_tail;     /* file videe */
 }
 
 /**
@@ -344,6 +372,7 @@ uint32_t   ENC_GetTotalStates(void)      { return s_total; }
 double ENC_GetHz(void)
 {
   if (s_mode == ENC_IDLE || s_ticks == 0u) return 0.0;
+  if (s_qmode && s_q_dir == 0)             return 0.0;   /* attente */
   return (double)s_timclk / (4.0 * (double)s_ticks);
 }
 
@@ -363,6 +392,149 @@ bool ENC_TakeDone(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* File de segments                                                           */
+/* -------------------------------------------------------------------------- */
+/**
+ * @brief  Precharge (ARR preload) la periode du prochain segment de la file,
+ *         s'il existe. Appelee depuis l'IT quand il reste un seul etat au
+ *         segment courant : la periode precedant le 1er etat du segment
+ *         suivant est ainsi deja la bonne (enchainement sans glitch).
+ */
+static void q_preload_next(void)
+{
+  if (s_q_head != s_q_tail)
+    TIM2->ARR = s_q[s_q_head & Q_MASK].ticks - 1u;
+}
+
+/**
+ * @brief  Retire le segment de tete et en fait le segment courant
+ *         (appelee avec la file non vide, depuis l'IT ou IT masquees).
+ *         Enregistre l'evenement "debut de segment".
+ */
+static void q_pop(void)
+{
+  const q_seg_t *g = &s_q[s_q_head & Q_MASK];
+  s_q_dir     = g->dir;
+  s_q_left    = g->count;
+  s_q_cur_id  = g->id;
+  s_ticks     = g->ticks;
+  if (g->dir != 0) s_dir = g->dir;
+  s_remaining = g->count;
+  s_total     = g->count;
+  s_q_head    = (uint16_t)(s_q_head + 1u);
+
+  s_qev[s_qev_w & QEV_MASK] = s_q_cur_id;
+  s_qev_w = (uint16_t)(s_qev_w + 1u);
+}
+
+/**
+ * @brief  Ajoute un segment en fin de file (possible pendant l'execution).
+ * @param  dir    +1 / -1 : deplacement de 'count' etats a la periode 'ticks' ;
+ *                0 : attente de 'count' millisecondes ('ticks' ignore).
+ * @param  ticks  Periode TIM2 (>= 2) pour un deplacement.
+ * @param  count  Nombre d'etats (deplacement) ou de ms (attente), > 0.
+ * @param  id     Identifiant renvoye dans les evenements "SEG id".
+ * @retval ENC_OK, ENC_ERR_COUNT (parametre invalide) ou ENC_ERR_FULL.
+ */
+ENC_Status_t ENC_QPush(int8_t dir, uint32_t ticks, uint32_t count, uint16_t id)
+{
+  if (count == 0u || dir > 1 || dir < -1)              return ENC_ERR_COUNT;
+  if (dir == 0) ticks = (uint32_t)((double)s_timclk / ENC_Q_WAIT_HZ + 0.5);
+  if (ticks < 2u)                                      return ENC_ERR_COUNT;
+  if ((uint16_t)(s_q_tail - s_q_head) >= ENC_Q_SIZE)   return ENC_ERR_FULL;
+
+  q_seg_t *g = &s_q[s_q_tail & Q_MASK];
+  g->dir   = dir;
+  g->ticks = ticks;
+  g->count = count;
+  g->id    = id;
+  __DMB();
+  s_q_tail = (uint16_t)(s_q_tail + 1u);   /* publie le segment pour l'IT */
+  return ENC_OK;
+}
+
+/**
+ * @brief  Demarre l'execution de la file (a l'arret uniquement).
+ * @retval ENC_OK, ENC_ERR_BUSY (mouvement en cours) ou ENC_ERR_COUNT (file vide).
+ */
+ENC_Status_t ENC_QStart(void)
+{
+  if (s_mode != ENC_IDLE)    return ENC_ERR_BUSY;
+  if (s_q_head == s_q_tail)  return ENC_ERR_COUNT;
+
+  __disable_irq();
+  s_prof  = false;
+  s_done  = false;
+  s_q_end = false;
+  q_pop();
+  s_qmode = true;
+  s_mode  = ENC_MOVE;
+  timer_start(s_ticks);
+  if (s_q_left == 1u) q_preload_next();
+  __enable_irq();
+  return ENC_OK;
+}
+
+/**
+ * @brief  Vide les segments en attente ; le segment courant se termine
+ *         normalement (utiliser ENC_Stop() pour un arret immediat).
+ */
+void ENC_QClear(void)
+{
+  __disable_irq();
+  s_q_head = s_q_tail;
+  __enable_irq();
+}
+
+/** @brief Nombre de segments en attente (hors segment courant). */
+uint16_t ENC_QCount(void) { return (uint16_t)(s_q_tail - s_q_head); }
+/** @brief Places libres dans la file. */
+uint16_t ENC_QFree(void)  { return (uint16_t)(ENC_Q_SIZE - ENC_QCount()); }
+/** @brief true pendant l'execution de la file. */
+bool     ENC_QActive(void) { return s_qmode && (s_mode != ENC_IDLE); }
+
+/**
+ * @brief  Identifiant du segment en cours d'execution.
+ * @param  id  Recoit l'identifiant.
+ * @retval false si la file n'est pas en cours d'execution.
+ */
+bool ENC_QCurrentId(uint16_t *id)
+{
+  if (!ENC_QActive()) return false;
+  *id = s_q_cur_id;
+  return true;
+}
+
+/**
+ * @brief  Lit le prochain evenement "debut de segment" (dans l'ordre).
+ * @param  id  Recoit l'identifiant du segment demarre.
+ * @retval true si un evenement etait en attente.
+ */
+bool ENC_QTakeSegEvent(uint16_t *id)
+{
+  uint16_t w = s_qev_w;
+  if (s_qev_r == w) return false;
+  if ((uint16_t)(w - s_qev_r) > QEV_SIZE) s_qev_r = (uint16_t)(w - QEV_SIZE); /* debordement */
+  *id = s_qev[s_qev_r & QEV_MASK];
+  s_qev_r = (uint16_t)(s_qev_r + 1u);
+  return true;
+}
+
+/**
+ * @brief  Lit et efface le drapeau "file epuisee".
+ * @retval true une seule fois apres la fin du dernier segment.
+ */
+bool ENC_QTakeEnd(void)
+{
+  bool e;
+  __disable_irq();
+  e = s_q_end;
+  s_q_end = false;
+  __enable_irq();
+  return e;
+}
+
+/* -------------------------------------------------------------------------- */
 /**
  * @brief  Appelee a chaque debordement de TIM2 (4 x f fois par seconde), depuis
  *         TIM2_IRQHandler. Pas de calcul flottant ici.
@@ -376,6 +548,48 @@ void ENC_TimerIRQ(void)
 {
   if ((TIM2->SR & TIM_SR_UIF) == 0u) return;
   TIM2->SR = ~TIM_SR_UIF;
+
+  /* ---- File de segments ---- */
+  if (s_qmode)
+  {
+    int8_t qd = s_q_dir;
+    if (qd != 0)
+    {
+#if ENC_DIR_INVERT
+      uint8_t qph = (uint8_t)((s_phase - (uint8_t)qd) & 3u);
+#else
+      uint8_t qph = (uint8_t)((s_phase + (uint8_t)qd) & 3u);
+#endif
+      s_phase     = qph;
+      GPIOA->BSRR = gray_bsrr[qph];
+      s_pos      += qd;
+    }
+    uint32_t left = s_q_left - 1u;
+    s_q_left    = left;
+    s_remaining = left;
+    if (left == 1u)
+    {
+      q_preload_next();                 /* periode du segment suivant */
+    }
+    else if (left == 0u)
+    {
+      if (s_q_head != s_q_tail)
+      {
+        q_pop();
+        if (s_q_left == 1u) q_preload_next();
+        else                TIM2->ARR = s_ticks - 1u;
+      }
+      else
+      {
+        TIM2->CR1  &= ~TIM_CR1_CEN;     /* file epuisee */
+        TIM2->DIER &= ~TIM_DIER_UIE;
+        s_mode  = ENC_IDLE;
+        s_qmode = false;
+        s_q_end = true;
+      }
+    }
+    return;
+  }
 
 #if ENC_DIR_INVERT
   int8_t d = (int8_t)(-s_dir);

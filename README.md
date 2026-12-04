@@ -55,6 +55,9 @@ Terminal à **115200 bauds, 8N1**, fin de ligne CR, LF ou CRLF. Réponses
 | `STATUS?` | état complet (IDLE, MOVE, RUN, SCEN) |
 | `PPCM n` / `PPCM?` | résolution en imp/cm (à l'arrêt) |
 | `SCEN n` / `SCEN?` | lance le scénario `n` / liste des scénarios |
+| `Q VA id v y` | file : ajoute un déplacement à `v` m/h sur `y` (m par défaut, ou `cm`, `mm`, `imp`) |
+| `Q WAIT id t` | file : ajoute une attente de `t` (s par défaut, ou `ms`, `min`) |
+| `Q GO` / `Q CLR` / `Q?` | file : démarre / arrête et vide / état |
 | `HELP` / `?` | aide |
 
 Unités : distance `x` en `imp` (défaut), `mm`, `cm`, `m` ; fréquence `f` en
@@ -66,6 +69,33 @@ VA 500 -50cm        remonte de 50 cm à 500 m/h
 MOVE 120.5cm 800mh
 RUN -500mh
 STOP
+```
+
+## File de segments (pilotage par Explofor ITM)
+
+L'application PC *Explofor ITM* envoie les scénarios de forage sous forme de
+**segments** (`Q VA`, `Q WAIT`) rangés dans une file de 64 places, puis `Q GO`.
+Les segments sont enchaînés **dans l'interruption de TIM2**, sans arrêt entre
+deux segments : la période du segment suivant est préchargée (ARR preload) un
+état avant la fin du segment courant. La file peut être alimentée pendant
+l'exécution (scénarios de longueur quelconque).
+
+- Réponses : `OK Q <id> free=<places libres>`, `OK Q GO`, `OK Q CLR`,
+  `Q run=0|1 seg=<id> n=<en attente> free=<n> pos=...`, `ERR FULL` si file pleine.
+- Évènements asynchrones : `SEG <id>` au début de chaque segment,
+  `QEND pos=...` quand la file est épuisée.
+- `STOP` (ou `Q CLR`) arrête immédiatement et vide la file.
+- Pendant l'exécution, le mode affiché est `MOVE` (progression du segment courant).
+
+```
+Q VA 1 300 2cm
+Q WAIT 2 100ms
+Q VA 3 900 -1cm
+Q GO
+SEG 1
+SEG 2
+SEG 3
+QEND pos=40.00 imp / 1.000 cm
 ```
 
 ## Interface tactile (TFT)
@@ -108,7 +138,7 @@ thème, calibration tactile.
 
 | Module | Rôle |
 |--------|------|
-| `encoder_sim` | génération A/B, mouvements, position, PPCM |
+| `encoder_sim` | génération A/B, mouvements, position, PPCM, file de segments |
 | `scenario` | profils de vitesse embarqués |
 | `cmd_parser` | réception USART2 et commandes ASCII |
 | `settings` | réglages persistants en flash |
